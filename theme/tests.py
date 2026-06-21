@@ -210,6 +210,67 @@ class TestPygmentizeEscapeMarkSafe(RegularTestCase):
             self.assertFalse("</script>" in line)
 
 
+class TestXSSViaPygmentizeFallback(RegularTestCase):
+    """Reproduction for GHSA-vp6q-7m36-pq3w: XSS via unescaped pygmentize fallback.
+
+    When pygments produces a different number of output lines than the input (a real scenario with
+    Ruby heredoc syntax, confirmed by test_pygmentize_lines_ruby_regression), _pygmentize_lines()
+    falls back to returning the raw, unescaped input lines. The caller pygmentize() then blindly
+    wraps every line with mark_safe(), so attacker-controlled <script> tags pass through to the
+    template without escaping.
+
+    To reproduce:
+        python manage.py test theme.tests.TestXSSViaPygmentizeFallback --settings=bugsink.settings.test
+
+    Expected (fixed): all lines are either escaped or not marked safe.
+    Actual (vulnerable): raw <script> tags are marked as SafeString -> XSS.
+    """
+
+    def _make_ruby_heredoc_frame(self, xss_payload):
+        """Build a frame whose Ruby heredoc triggers a pygments line-count mismatch (pygments#2998).
+        The XSS payload is placed in the last post_context line."""
+        return {
+            'filename': 'postgresql_adapter.rb',
+            'pre_context': [
+                '        #  - format_type includes the column size constraint, e.g. varchar(50)',
+            ],
+            'context_line': '        #  - ::regclass is a function that gives the id for a table name',
+            'post_context': [
+                '        def column_definitions(table_name) #:nodoc:',
+                "          exec_query(<<-end_sql, 'SCHEMA').rows",
+                '              SELECT a.attname, format_type(a.atttypid, a.atttypmod),',
+                '                     pg_get_expr(d.adbin, d.adrelid), a.attnotnull, a.atttypid, a.atttypmod',
+                xss_payload,
+            ],
+        }
+
+    def test_xss_script_tag_marked_safe(self):
+        xss = "<script>alert('XSS')</script>"
+        out = pygmentize(self._make_ruby_heredoc_frame(xss), platform='ruby')
+
+        all_lines = out['pre_context'] + [out['context_line']] + out['post_context']
+
+        for line in all_lines:
+            if isinstance(line, SafeString):
+                self.assertNotIn("<script>", line, (
+                    f"XSS: raw <script> tag is marked as SafeString and will render unescaped. "
+                    f"Line content: {line!r}"
+                ))
+
+    def test_xss_img_onerror_marked_safe(self):
+        xss = "<img src=x onerror=alert(1)>"
+        out = pygmentize(self._make_ruby_heredoc_frame(xss), platform='ruby')
+
+        all_lines = out['pre_context'] + [out['context_line']] + out['post_context']
+
+        for line in all_lines:
+            if isinstance(line, SafeString):
+                self.assertNotIn("<img ", line, (
+                    f"XSS: raw <img> tag is marked as SafeString and will render unescaped. "
+                    f"Line content: {line!r}"
+                ))
+
+
 class TimestampWithMillisTagTest(RegularTestCase):
     def test_float_input_produces_expected_safe_string(self):
         ts = 1620130245.1234
